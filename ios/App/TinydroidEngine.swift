@@ -46,7 +46,10 @@ final class TinydroidEngine: ObservableObject {
 
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let dataDir = docs.appendingPathComponent("tinydroid-data", isDirectory: true).path
-        let systemDir = Bundle.main.resourcePath ?? docs.path
+        let docsSystemDex = docs.appendingPathComponent("system/framework/tinydroid.dex").path
+        let systemDir = FileManager.default.fileExists(atPath: docsSystemDex)
+            ? docs.path
+            : (Bundle.main.resourcePath ?? docs.path)
         let locale = Locale.current.identifier.replacingOccurrences(of: "_", with: "-")
         let tz = TimeZone.current.identifier
 
