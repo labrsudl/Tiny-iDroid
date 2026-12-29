@@ -419,7 +419,6 @@ impl RuntimeState {
     }
 }
 
-static mut STATE: Option<RuntimeState> = None;
 static LAST_ERR: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn set_last_error(msg: String) {
@@ -436,9 +435,242 @@ pub extern "C" fn tinydroid_ios_last_error() -> *mut c_char {
     CString::new(msg).map_or(std::ptr::null_mut(), |c| c.into_raw())
 }
 
-#[allow(static_mut_refs)]
-fn rt_mut() -> Option<&'static mut RuntimeState> {
-    unsafe { STATE.as_mut() }
+enum VmCmd {
+    Boot {
+        system_dir: String,
+        data_dir: String,
+        open_target: String,
+        w: i32,
+        h: i32,
+        dpi: i32,
+        locale: String,
+        tz: String,
+        reply: std::sync::mpsc::SyncSender<i32>,
+    },
+    Open {
+        arg: String,
+        is_host_file: bool,
+        reply: std::sync::mpsc::SyncSender<i32>,
+    },
+    Step {
+        ms: f64,
+        reply: std::sync::mpsc::SyncSender<f64>,
+    },
+    Touch(i32, f32, f32),
+    Key(i32, i32, i32),
+    Text(String),
+    MemoryWarning,
+    Sync,
+}
+
+static VM_TX: OnceLock<std::sync::mpsc::Sender<VmCmd>> = OnceLock::new();
+
+fn vm_tx() -> &'static std::sync::mpsc::Sender<VmCmd> {
+    VM_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<VmCmd>();
+        std::thread::Builder::new()
+            .name("tinydroid-vm".into())
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let mut state: Option<RuntimeState> = None;
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        VmCmd::Boot {
+                            system_dir,
+                            data_dir,
+                            open_target,
+                            w,
+                            h,
+                            dpi,
+                            locale,
+                            tz,
+                            reply,
+                        } => {
+                            let mut rt = RuntimeState {
+                                system_dir,
+                                data_dir,
+                                w,
+                                h,
+                                dpi,
+                                locale,
+                                tz,
+                                bound_apks: Vec::new(),
+                                machine: None,
+                            };
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                rt.boot(&open_target)
+                            }));
+                            let rc = match res {
+                                Ok(Ok(())) => {
+                                    write_log("[boot] OK");
+                                    set_last_error(String::new());
+                                    state = Some(rt);
+                                    0
+                                }
+                                Ok(Err(e)) => {
+                                    write_log(&format!("[boot] error: {e}"));
+                                    set_last_error(e);
+                                    -1
+                                }
+                                Err(payload) => {
+                                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                                        (*s).to_string()
+                                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                                        s.clone()
+                                    } else {
+                                        "unknown rust panic during boot".to_string()
+                                    };
+                                    write_log(&format!("[boot] panic: {msg}"));
+                                    set_last_error(format!("panic: {msg}"));
+                                    -1
+                                }
+                            };
+                            let _ = reply.send(rc);
+                        }
+                        VmCmd::Open {
+                            arg,
+                            is_host_file,
+                            reply,
+                        } => {
+                            let rc = if let Some(rt) = state.as_mut() {
+                                let target = if is_host_file && !arg.is_empty() {
+                                    let fname = std::path::Path::new(&arg)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("app.apk");
+                                    let guest = format!("/data/local/tmp/{fname}");
+                                    rt.bound_apks.retain(|x| x.0 != guest);
+                                    rt.bound_apks.push((guest.clone(), arg));
+                                    guest
+                                } else {
+                                    arg
+                                };
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    rt.boot(&target)
+                                })) {
+                                    Ok(Ok(())) => 0,
+                                    Ok(Err(e)) => {
+                                        write_log(&format!("[open] error: {e}"));
+                                        set_last_error(e);
+                                        -1
+                                    }
+                                    Err(_) => {
+                                        write_log("[open] panic during open");
+                                        -1
+                                    }
+                                }
+                            } else {
+                                -1
+                            };
+                            let _ = reply.send(rc);
+                        }
+                        VmCmd::Step { ms, reply } => {
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || -> f64 {
+                                    let Some(rt) = state.as_mut() else { return -1.0 };
+                                    let Some(m) = rt.machine.as_mut() else { return -1.0 };
+                                    let d = m.step((ms.max(0.1) * 1e6) as u64);
+                                    let mut next_open: Option<String> = None;
+                                    for ev in m.events() {
+                                        match ev {
+                                            Event::Open(s) => next_open = Some(s),
+                                            Event::Home => next_open = Some(String::new()),
+                                            Event::Keyboard(b) => queues()
+                                                .lock()
+                                                .unwrap()
+                                                .events
+                                                .push_back(format!("keyboard {}", b as i32)),
+                                            Event::Crash(s) => {
+                                                write_log(&format!("[app crash] {s}"));
+                                                queues()
+                                                    .lock()
+                                                    .unwrap()
+                                                    .events
+                                                    .push_back(format!("crash {s}"));
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    let exited = m.vm.exit_code.is_some();
+                                    if let Some(target) = next_open {
+                                        write_log(&format!("[open] switching to {target:?}"));
+                                        if let Err(e) = rt.boot(&target) {
+                                            write_log(&format!("[open] failed: {e}"));
+                                            set_last_error(e);
+                                            return -1.0;
+                                        }
+                                        return 0.0;
+                                    }
+                                    if exited {
+                                        return -1.0;
+                                    }
+                                    if d == u64::MAX { 16.0 } else { d as f64 / 1e6 }
+                                },
+                            ));
+                            let val = match res {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    write_log("[step] caught panic");
+                                    queues()
+                                        .lock()
+                                        .unwrap()
+                                        .events
+                                        .push_back("crash step panic (cek tinydroid.log)".into());
+                                    -1.0
+                                }
+                            };
+                            let _ = reply.send(val);
+                        }
+                        VmCmd::Touch(action, x, y) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                if let Some(rt) = state.as_mut() {
+                                    if let Some(m) = rt.machine.as_mut() {
+                                        m.touch(action, x, y);
+                                    }
+                                }
+                            }));
+                        }
+                        VmCmd::Key(action, code, meta) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                if let Some(rt) = state.as_mut() {
+                                    if let Some(m) = rt.machine.as_mut() {
+                                        m.key(action, code, meta);
+                                    }
+                                }
+                            }));
+                        }
+                        VmCmd::Text(s) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                if let Some(rt) = state.as_mut() {
+                                    if let Some(m) = rt.machine.as_mut() {
+                                        m.text(&s);
+                                    }
+                                }
+                            }));
+                        }
+                        VmCmd::MemoryWarning => {
+                            if let Some(rt) = state.as_mut() {
+                                if let Some(m) = rt.machine.as_mut() {
+                                    m.vm.gc(true);
+                                    m.vm.trim_memory();
+                                    m.vm.ext.files.fs.reclaim(true, 10_000_000);
+                                    m.vm.ext.files.fs.sync();
+                                }
+                            }
+                        }
+                        VmCmd::Sync => {
+                            if let Some(rt) = state.as_mut() {
+                                if let Some(m) = rt.machine.as_mut() {
+                                    m.vm.ext.files.fs.sync();
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn tinydroid-vm thread");
+        tx
+    })
 }
 
 unsafe fn cstr<'a>(p: *const c_char) -> String {
@@ -471,175 +703,63 @@ pub unsafe extern "C" fn tinydroid_ios_boot(
         write_log(&format!("[PANIC] {info}"));
     }));
     write_log(&format!("[boot] system_dir={sys} data_dir={data} w={w} h={h} dpi={dpi}"));
-    let mut rt = RuntimeState {
+    let (reply, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = vm_tx().send(VmCmd::Boot {
         system_dir: sys,
         data_dir: data,
+        open_target: cstr(open_target),
         w,
         h,
         dpi,
         locale: cstr(locale),
         tz: cstr(tz),
-        bound_apks: Vec::new(),
-        machine: None,
-    };
-    let target = cstr(open_target);
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.boot(&target)));
-    match res {
-        Ok(Ok(())) => {
-            write_log("[boot] OK");
-            set_last_error(String::new());
-            STATE = Some(rt);
-            0
-        }
-        Ok(Err(e)) => {
-            write_log(&format!("[boot] error: {e}"));
-            set_last_error(e);
-            -1
-        }
-        Err(payload) => {
-            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_string()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "unknown rust panic during boot".to_string()
-            };
-            write_log(&format!("[boot] panic: {msg}"));
-            set_last_error(format!("panic: {msg}"));
-            -1
-        }
-    }
+        reply,
+    });
+    rx.recv().unwrap_or(-1)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tinydroid_ios_open(guest_or_host_apk: *const c_char, is_host_file: bool) -> i32 {
-    let arg = cstr(guest_or_host_apk);
-    let Some(rt) = rt_mut() else { return -1 };
-    let target = if is_host_file && !arg.is_empty() {
-        let fname = std::path::Path::new(&arg)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("app.apk");
-        let guest = format!("/data/local/tmp/{fname}");
-        rt.bound_apks.retain(|x| x.0 != guest);
-        rt.bound_apks.push((guest.clone(), arg));
-        guest
-    } else {
-        arg
-    };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.boot(&target))) {
-        Ok(Ok(())) => 0,
-        Ok(Err(e)) => {
-            write_log(&format!("[open] error: {e}"));
-            set_last_error(e);
-            -1
-        }
-        Err(_) => {
-            write_log("[open] panic during open");
-            -1
-        }
-    }
+    let (reply, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = vm_tx().send(VmCmd::Open {
+        arg: cstr(guest_or_host_apk),
+        is_host_file,
+        reply,
+    });
+    rx.recv().unwrap_or(-1)
 }
 
 /// Runs the VM for up to `ms` milliseconds. Returns milliseconds until next step, or -1 on exit.
 #[no_mangle]
 pub extern "C" fn tinydroid_ios_step(ms: f64) -> f64 {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> f64 {
-        let Some(rt) = rt_mut() else { return -1.0 };
-        let Some(m) = rt.machine.as_mut() else { return -1.0 };
-
-        let d = m.step((ms.max(0.1) * 1e6) as u64);
-        let mut next_open: Option<String> = None;
-        for ev in m.events() {
-            match ev {
-                Event::Open(s) => next_open = Some(s),
-                Event::Home => next_open = Some(String::new()),
-                Event::Keyboard(b) => queues().lock().unwrap().events.push_back(format!("keyboard {}", b as i32)),
-                Event::Crash(s) => {
-                    write_log(&format!("[app crash] {s}"));
-                    queues().lock().unwrap().events.push_back(format!("crash {s}"));
-                }
-                _ => {}
-            }
-        }
-        let exited = m.vm.exit_code.is_some();
-        if let Some(target) = next_open {
-            write_log(&format!("[open] switching to {target:?}"));
-            if let Err(e) = rt.boot(&target) {
-                write_log(&format!("[open] failed: {e}"));
-                set_last_error(e);
-                return -1.0;
-            }
-            return 0.0;
-        }
-        if exited {
-            return -1.0;
-        }
-        if d == u64::MAX { 16.0 } else { d as f64 / 1e6 }
-    }));
-    match res {
-        Ok(v) => v,
-        Err(_) => {
-            write_log("[step] caught panic");
-            queues().lock().unwrap().events.push_back("crash step panic (cek tinydroid.log)".into());
-            -1.0
-        }
-    }
+    let (reply, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = vm_tx().send(VmCmd::Step { ms, reply });
+    rx.recv().unwrap_or(-1.0)
 }
 
 #[no_mangle]
 pub extern "C" fn tinydroid_ios_touch(action: i32, x: f32, y: f32) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Some(rt) = rt_mut() {
-            if let Some(m) = rt.machine.as_mut() {
-                m.touch(action, x, y);
-            }
-        }
-    }));
+    let _ = vm_tx().send(VmCmd::Touch(action, x, y));
 }
 
 #[no_mangle]
 pub extern "C" fn tinydroid_ios_key(action: i32, code: i32, meta: i32) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Some(rt) = rt_mut() {
-            if let Some(m) = rt.machine.as_mut() {
-                m.key(action, code, meta);
-            }
-        }
-    }));
+    let _ = vm_tx().send(VmCmd::Key(action, code, meta));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tinydroid_ios_text(utf8: *const c_char) {
-    let s = cstr(utf8);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Some(rt) = rt_mut() {
-            if let Some(m) = rt.machine.as_mut() {
-                m.text(&s);
-            }
-        }
-    }));
+    let _ = vm_tx().send(VmCmd::Text(cstr(utf8)));
 }
 
 #[no_mangle]
 pub extern "C" fn tinydroid_ios_memory_warning() {
-    if let Some(rt) = rt_mut() {
-        if let Some(m) = rt.machine.as_mut() {
-            m.vm.gc(true);
-            m.vm.trim_memory();
-            m.vm.ext.files.fs.reclaim(true, 10_000_000);
-            m.vm.ext.files.fs.sync();
-        }
-    }
+    let _ = vm_tx().send(VmCmd::MemoryWarning);
 }
 
 #[no_mangle]
 pub extern "C" fn tinydroid_ios_sync() {
-    if let Some(rt) = rt_mut() {
-        if let Some(m) = rt.machine.as_mut() {
-            m.vm.ext.files.fs.sync();
-        }
-    }
+    let _ = vm_tx().send(VmCmd::Sync);
 }
 
 #[no_mangle]

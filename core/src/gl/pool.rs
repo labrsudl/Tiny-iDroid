@@ -31,7 +31,8 @@ impl Pool {
         for k in 0..n {
             let s = sh.clone();
             // drawing needs little stack, and what is not touched costs nothing
-            if let Ok(t) = std::thread::Builder::new().name(format!("gl {k}")).stack_size(256 << 10).spawn(move || help(&s, k + 1)) { th.push(t); } else { ready(&sh); }
+            let stack = if cfg!(target_os = "ios") { 1 << 20 } else { 256 << 10 };
+            if let Ok(t) = std::thread::Builder::new().name(format!("gl {k}")).stack_size(stack).spawn(move || help(&s, k + 1)) { th.push(t); } else { ready(&sh); }
         }
         // until the host knows them, they must not meet a page that is on its way back
         let mut s = sh.s.lock().unwrap();
