@@ -56,6 +56,36 @@ fn queues() -> &'static Mutex<SharedQueues> {
     QUEUES.get_or_init(|| Mutex::new(SharedQueues::new(720, 1280)))
 }
 
+static LOG_FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+
+fn init_log_file(data_dir: &str) {
+    use std::path::Path;
+    let log_path = Path::new(data_dir)
+        .parent()
+        .unwrap_or_else(|| Path::new(data_dir))
+        .join("tinydroid.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .ok();
+    *LOG_FILE.get_or_init(|| Mutex::new(None)).lock().unwrap() = file;
+}
+
+fn write_log(line: &str) {
+    use std::io::Write;
+    eprintln!("{line}");
+    if let Some(m) = LOG_FILE.get() {
+        if let Ok(mut guard) = m.lock() {
+            if let Some(f) = guard.as_mut() {
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+        }
+    }
+}
+
 struct SockEntry {
     fd: c_int,
     udp: bool,
@@ -100,8 +130,8 @@ impl Host for IosHost {
     }
 
     fn log(&mut self, prio: i32, tag: &str, msg: &str) {
-        if prio >= 4 {
-            eprintln!("[{tag}] {msg}");
+        if prio >= 3 {
+            write_log(&format!("[{prio}][{tag}] {msg}"));
         }
     }
 
@@ -434,9 +464,13 @@ pub unsafe extern "C" fn tinydroid_ios_boot(
         let mut q = queues().lock().unwrap();
         *q = SharedQueues::new(w, h);
     }
+    let sys = cstr(system_dir);
+    let data = cstr(data_dir);
+    init_log_file(&data);
+    write_log(&format!("[boot] system_dir={sys} data_dir={data} w={w} h={h} dpi={dpi}"));
     let mut rt = RuntimeState {
-        system_dir: cstr(system_dir),
-        data_dir: cstr(data_dir),
+        system_dir: sys,
+        data_dir: data,
         w,
         h,
         dpi,
@@ -449,13 +483,14 @@ pub unsafe extern "C" fn tinydroid_ios_boot(
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.boot(&target)));
     match res {
         Ok(Ok(())) => {
+            write_log("[boot] OK");
             set_last_error(String::new());
             STATE = Some(rt);
             0
         }
         Ok(Err(e)) => {
-            set_last_error(e.clone());
-            eprintln!("tinydroid_ios_boot error: {e}");
+            write_log(&format!("[boot] error: {e}"));
+            set_last_error(e);
             -1
         }
         Err(payload) => {
@@ -466,8 +501,8 @@ pub unsafe extern "C" fn tinydroid_ios_boot(
             } else {
                 "unknown rust panic during boot".to_string()
             };
+            write_log(&format!("[boot] panic: {msg}"));
             set_last_error(format!("panic: {msg}"));
-            eprintln!("tinydroid_ios_boot panic: {msg}");
             -1
         }
     }
