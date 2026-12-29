@@ -57,8 +57,10 @@ fn queues() -> &'static Mutex<SharedQueues> {
 }
 
 static LOG_FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+static LOG_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 fn init_log_file(data_dir: &str) {
+    use std::os::unix::io::AsRawFd;
     use std::path::Path;
     let log_path = Path::new(data_dir)
         .parent()
@@ -70,7 +72,63 @@ fn init_log_file(data_dir: &str) {
         .truncate(true)
         .open(&log_path)
         .ok();
+    if let Some(ref f) = file {
+        LOG_FD.store(f.as_raw_fd(), std::sync::atomic::Ordering::Relaxed);
+    }
     *LOG_FILE.get_or_init(|| Mutex::new(None)).lock().unwrap() = file;
+}
+
+extern "C" fn crash_signal_handler(sig: c_int, info: *mut libc::siginfo_t, _ctx: *mut std::ffi::c_void) {
+    let fd = LOG_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        let addr = if info.is_null() {
+            0usize
+        } else {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            unsafe { (*info).si_addr as usize }
+            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+            unsafe { (*info).si_addr() as usize }
+        };
+        let mut buf = [0u8; 96];
+        let prefix = b"[SIGNAL] sig=";
+        let mut i = 0;
+        buf[..prefix.len()].copy_from_slice(prefix);
+        i += prefix.len();
+        let s = sig as u32;
+        if s >= 10 {
+            buf[i] = b'0' + ((s / 10) % 10) as u8;
+            i += 1;
+        }
+        buf[i] = b'0' + (s % 10) as u8;
+        i += 1;
+        let mid = b" addr=0x";
+        buf[i..i + mid.len()].copy_from_slice(mid);
+        i += mid.len();
+        for shift in (0..16).rev() {
+            let nib = ((addr >> (shift * 4)) & 0xf) as u8;
+            buf[i] = if nib < 10 { b'0' + nib } else { b'a' + nib - 10 };
+            i += 1;
+        }
+        buf[i] = b'\n';
+        i += 1;
+        unsafe { libc::write(fd, buf.as_ptr() as *const _, i) };
+    }
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = crash_signal_handler as usize;
+        sa.sa_flags = libc::SA_SIGINFO;
+        libc::sigemptyset(&mut sa.sa_mask);
+        for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGABRT] {
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
 }
 
 fn write_log(line: &str) {
@@ -465,6 +523,8 @@ enum VmCmd {
 
 static VM_TX: OnceLock<std::sync::mpsc::Sender<VmCmd>> = OnceLock::new();
 
+static VM_EXITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn vm_tx() -> &'static std::sync::mpsc::Sender<VmCmd> {
     VM_TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<VmCmd>();
@@ -473,142 +533,218 @@ fn vm_tx() -> &'static std::sync::mpsc::Sender<VmCmd> {
             .stack_size(8 << 20)
             .spawn(move || {
                 let mut state: Option<RuntimeState> = None;
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        VmCmd::Boot {
-                            system_dir,
-                            data_dir,
-                            open_target,
-                            w,
-                            h,
-                            dpi,
-                            locale,
-                            tz,
-                            reply,
-                        } => {
-                            let mut rt = RuntimeState {
+                let mut next_wait = std::time::Duration::from_millis(16);
+                loop {
+                    let first = if state.as_ref().is_some_and(|rt| rt.machine.is_some()) {
+                        rx.recv_timeout(next_wait).ok()
+                    } else {
+                        rx.recv().ok()
+                    };
+                    let mut cmds = Vec::new();
+                    if let Some(c) = first {
+                        cmds.push(c);
+                    }
+                    while let Ok(c) = rx.try_recv() {
+                        cmds.push(c);
+                    }
+                    for cmd in cmds {
+                        match cmd {
+                            VmCmd::Boot {
                                 system_dir,
                                 data_dir,
+                                open_target,
                                 w,
                                 h,
                                 dpi,
                                 locale,
                                 tz,
-                                bound_apks: Vec::new(),
-                                machine: None,
-                            };
-                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                rt.boot(&open_target)
-                            }));
-                            let rc = match res {
-                                Ok(Ok(())) => {
-                                    write_log("[boot] OK");
-                                    set_last_error(String::new());
-                                    state = Some(rt);
-                                    0
-                                }
-                                Ok(Err(e)) => {
-                                    write_log(&format!("[boot] error: {e}"));
-                                    set_last_error(e);
-                                    -1
-                                }
-                                Err(payload) => {
-                                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                                        (*s).to_string()
-                                    } else if let Some(s) = payload.downcast_ref::<String>() {
-                                        s.clone()
-                                    } else {
-                                        "unknown rust panic during boot".to_string()
-                                    };
-                                    write_log(&format!("[boot] panic: {msg}"));
-                                    set_last_error(format!("panic: {msg}"));
-                                    -1
-                                }
-                            };
-                            let _ = reply.send(rc);
-                        }
-                        VmCmd::Open {
-                            arg,
-                            is_host_file,
-                            reply,
-                        } => {
-                            let rc = if let Some(rt) = state.as_mut() {
-                                let target = if is_host_file && !arg.is_empty() {
-                                    let fname = std::path::Path::new(&arg)
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("app.apk");
-                                    let guest = format!("/data/local/tmp/{fname}");
-                                    rt.bound_apks.retain(|x| x.0 != guest);
-                                    rt.bound_apks.push((guest.clone(), arg));
-                                    guest
-                                } else {
-                                    arg
+                                reply,
+                            } => {
+                                VM_EXITED.store(false, std::sync::atomic::Ordering::Relaxed);
+                                let mut rt = RuntimeState {
+                                    system_dir,
+                                    data_dir,
+                                    w,
+                                    h,
+                                    dpi,
+                                    locale,
+                                    tz,
+                                    bound_apks: Vec::new(),
+                                    machine: None,
                                 };
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    rt.boot(&target)
-                                })) {
-                                    Ok(Ok(())) => 0,
+                                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    rt.boot(&open_target)
+                                }));
+                                let rc = match res {
+                                    Ok(Ok(())) => {
+                                        write_log("[boot] OK");
+                                        set_last_error(String::new());
+                                        state = Some(rt);
+                                        0
+                                    }
                                     Ok(Err(e)) => {
-                                        write_log(&format!("[open] error: {e}"));
+                                        write_log(&format!("[boot] error: {e}"));
                                         set_last_error(e);
                                         -1
                                     }
-                                    Err(_) => {
-                                        write_log("[open] panic during open");
+                                    Err(payload) => {
+                                        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                                            (*s).to_string()
+                                        } else if let Some(s) = payload.downcast_ref::<String>() {
+                                            s.clone()
+                                        } else {
+                                            "unknown rust panic during boot".to_string()
+                                        };
+                                        write_log(&format!("[boot] panic: {msg}"));
+                                        set_last_error(format!("panic: {msg}"));
                                         -1
                                     }
+                                };
+                                next_wait = std::time::Duration::from_millis(0);
+                                let _ = reply.send(rc);
+                            }
+                            VmCmd::Open {
+                                arg,
+                                is_host_file,
+                                reply,
+                            } => {
+                                VM_EXITED.store(false, std::sync::atomic::Ordering::Relaxed);
+                                let rc = if let Some(rt) = state.as_mut() {
+                                    let target = if is_host_file && !arg.is_empty() {
+                                        let fname = std::path::Path::new(&arg)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("app.apk");
+                                        let guest = format!("/data/local/tmp/{fname}");
+                                        rt.bound_apks.retain(|x| x.0 != guest);
+                                        rt.bound_apks.push((guest.clone(), arg));
+                                        guest
+                                    } else {
+                                        arg
+                                    };
+                                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        rt.boot(&target)
+                                    })) {
+                                        Ok(Ok(())) => 0,
+                                        Ok(Err(e)) => {
+                                            write_log(&format!("[open] error: {e}"));
+                                            set_last_error(e);
+                                            -1
+                                        }
+                                        Err(_) => {
+                                            write_log("[open] panic during open");
+                                            -1
+                                        }
+                                    }
+                                } else {
+                                    -1
+                                };
+                                next_wait = std::time::Duration::from_millis(0);
+                                let _ = reply.send(rc);
+                            }
+                            VmCmd::Step { reply, .. } => {
+                                let _ = reply.send(if VM_EXITED.load(std::sync::atomic::Ordering::Relaxed) {
+                                    -1.0
+                                } else {
+                                    16.0
+                                });
+                            }
+                            VmCmd::Touch(action, x, y) => {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    if let Some(rt) = state.as_mut() {
+                                        if let Some(m) = rt.machine.as_mut() {
+                                            m.touch(action, x, y);
+                                        }
+                                    }
+                                }));
+                                next_wait = std::time::Duration::from_millis(0);
+                            }
+                            VmCmd::Key(action, code, meta) => {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    if let Some(rt) = state.as_mut() {
+                                        if let Some(m) = rt.machine.as_mut() {
+                                            m.key(action, code, meta);
+                                        }
+                                    }
+                                }));
+                                next_wait = std::time::Duration::from_millis(0);
+                            }
+                            VmCmd::Text(s) => {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    if let Some(rt) = state.as_mut() {
+                                        if let Some(m) = rt.machine.as_mut() {
+                                            m.text(&s);
+                                        }
+                                    }
+                                }));
+                                next_wait = std::time::Duration::from_millis(0);
+                            }
+                            VmCmd::MemoryWarning => {
+                                if let Some(rt) = state.as_mut() {
+                                    if let Some(m) = rt.machine.as_mut() {
+                                        m.vm.gc(true);
+                                        m.vm.trim_memory();
+                                        m.vm.ext.files.fs.reclaim(true, 10_000_000);
+                                        m.vm.ext.files.fs.sync();
+                                    }
                                 }
-                            } else {
-                                -1
-                            };
-                            let _ = reply.send(rc);
+                            }
+                            VmCmd::Sync => {
+                                if let Some(rt) = state.as_mut() {
+                                    if let Some(m) = rt.machine.as_mut() {
+                                        m.vm.ext.files.fs.sync();
+                                    }
+                                }
+                            }
                         }
-                        VmCmd::Step { ms, reply } => {
-                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                || -> f64 {
-                                    let Some(rt) = state.as_mut() else { return -1.0 };
-                                    let Some(m) = rt.machine.as_mut() else { return -1.0 };
-                                    let d = m.step((ms.max(0.1) * 1e6) as u64);
-                                    let mut next_open: Option<String> = None;
-                                    for ev in m.events() {
-                                        match ev {
-                                            Event::Open(s) => next_open = Some(s),
-                                            Event::Home => next_open = Some(String::new()),
-                                            Event::Keyboard(b) => queues()
+                    }
+
+                    if let Some(rt) = state.as_mut() {
+                        if rt.machine.is_some() {
+                            let step_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> u64 {
+                                let m = rt.machine.as_mut().unwrap();
+                                let d = m.step(10_000_000);
+                                let mut next_open: Option<String> = None;
+                                for ev in m.events() {
+                                    match ev {
+                                        Event::Open(s) => next_open = Some(s),
+                                        Event::Home => next_open = Some(String::new()),
+                                        Event::Keyboard(b) => queues()
+                                            .lock()
+                                            .unwrap()
+                                            .events
+                                            .push_back(format!("keyboard {}", b as i32)),
+                                        Event::Crash(s) => {
+                                            write_log(&format!("[app crash] {s}"));
+                                            queues()
                                                 .lock()
                                                 .unwrap()
                                                 .events
-                                                .push_back(format!("keyboard {}", b as i32)),
-                                            Event::Crash(s) => {
-                                                write_log(&format!("[app crash] {s}"));
-                                                queues()
-                                                    .lock()
-                                                    .unwrap()
-                                                    .events
-                                                    .push_back(format!("crash {s}"));
-                                            }
-                                            _ => {}
+                                                .push_back(format!("crash {s}"));
                                         }
+                                        _ => {}
                                     }
-                                    let exited = m.vm.exit_code.is_some();
-                                    if let Some(target) = next_open {
-                                        write_log(&format!("[open] switching to {target:?}"));
-                                        if let Err(e) = rt.boot(&target) {
-                                            write_log(&format!("[open] failed: {e}"));
-                                            set_last_error(e);
-                                            return -1.0;
-                                        }
-                                        return 0.0;
+                                }
+                                let exited = m.vm.exit_code.is_some();
+                                if let Some(target) = next_open {
+                                    write_log(&format!("[open] switching to {target:?}"));
+                                    if let Err(e) = rt.boot(&target) {
+                                        write_log(&format!("[open] failed: {e}"));
+                                        set_last_error(e);
+                                        VM_EXITED.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return 16_000_000;
                                     }
-                                    if exited {
-                                        return -1.0;
-                                    }
-                                    if d == u64::MAX { 16.0 } else { d as f64 / 1e6 }
-                                },
-                            ));
-                            let val = match res {
-                                Ok(v) => v,
+                                    return 0;
+                                }
+                                if exited {
+                                    VM_EXITED.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    return 16_000_000;
+                                }
+                                d
+                            }));
+                            next_wait = match step_res {
+                                Ok(d) if d == u64::MAX => std::time::Duration::from_millis(16),
+                                Ok(d) => std::time::Duration::from_nanos(d.min(16_000_000)),
                                 Err(_) => {
                                     write_log("[step] caught panic");
                                     queues()
@@ -616,54 +752,10 @@ fn vm_tx() -> &'static std::sync::mpsc::Sender<VmCmd> {
                                         .unwrap()
                                         .events
                                         .push_back("crash step panic (cek tinydroid.log)".into());
-                                    -1.0
+                                    VM_EXITED.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    std::time::Duration::from_millis(16)
                                 }
                             };
-                            let _ = reply.send(val);
-                        }
-                        VmCmd::Touch(action, x, y) => {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                if let Some(rt) = state.as_mut() {
-                                    if let Some(m) = rt.machine.as_mut() {
-                                        m.touch(action, x, y);
-                                    }
-                                }
-                            }));
-                        }
-                        VmCmd::Key(action, code, meta) => {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                if let Some(rt) = state.as_mut() {
-                                    if let Some(m) = rt.machine.as_mut() {
-                                        m.key(action, code, meta);
-                                    }
-                                }
-                            }));
-                        }
-                        VmCmd::Text(s) => {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                if let Some(rt) = state.as_mut() {
-                                    if let Some(m) = rt.machine.as_mut() {
-                                        m.text(&s);
-                                    }
-                                }
-                            }));
-                        }
-                        VmCmd::MemoryWarning => {
-                            if let Some(rt) = state.as_mut() {
-                                if let Some(m) = rt.machine.as_mut() {
-                                    m.vm.gc(true);
-                                    m.vm.trim_memory();
-                                    m.vm.ext.files.fs.reclaim(true, 10_000_000);
-                                    m.vm.ext.files.fs.sync();
-                                }
-                            }
-                        }
-                        VmCmd::Sync => {
-                            if let Some(rt) = state.as_mut() {
-                                if let Some(m) = rt.machine.as_mut() {
-                                    m.vm.ext.files.fs.sync();
-                                }
-                            }
                         }
                     }
                 }
@@ -699,6 +791,7 @@ pub unsafe extern "C" fn tinydroid_ios_boot(
     let sys = cstr(system_dir);
     let data = cstr(data_dir);
     init_log_file(&data);
+    install_signal_handlers();
     std::panic::set_hook(Box::new(|info| {
         write_log(&format!("[PANIC] {info}"));
     }));
@@ -729,12 +822,14 @@ pub unsafe extern "C" fn tinydroid_ios_open(guest_or_host_apk: *const c_char, is
     rx.recv().unwrap_or(-1)
 }
 
-/// Runs the VM for up to `ms` milliseconds. Returns milliseconds until next step, or -1 on exit.
+/// Non-blocking status check for CADisplayLink; actual stepping runs asynchronously on tinydroid-vm.
 #[no_mangle]
-pub extern "C" fn tinydroid_ios_step(ms: f64) -> f64 {
-    let (reply, rx) = std::sync::mpsc::sync_channel(1);
-    let _ = vm_tx().send(VmCmd::Step { ms, reply });
-    rx.recv().unwrap_or(-1.0)
+pub extern "C" fn tinydroid_ios_step(_ms: f64) -> f64 {
+    if VM_EXITED.load(std::sync::atomic::Ordering::Relaxed) {
+        -1.0
+    } else {
+        16.0
+    }
 }
 
 #[no_mangle]
