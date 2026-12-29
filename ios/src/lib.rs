@@ -467,6 +467,9 @@ pub unsafe extern "C" fn tinydroid_ios_boot(
     let sys = cstr(system_dir);
     let data = cstr(data_dir);
     init_log_file(&data);
+    std::panic::set_hook(Box::new(|info| {
+        write_log(&format!("[PANIC] {info}"));
+    }));
     write_log(&format!("[boot] system_dir={sys} data_dir={data} w={w} h={h} dpi={dpi}"));
     let mut rt = RuntimeState {
         system_dir: sys,
@@ -524,10 +527,15 @@ pub unsafe extern "C" fn tinydroid_ios_open(guest_or_host_apk: *const c_char, is
     } else {
         arg
     };
-    match rt.boot(&target) {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("tinydroid_ios_open error: {e}");
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.boot(&target))) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            write_log(&format!("[open] error: {e}"));
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            write_log("[open] panic during open");
             -1
         }
     }
@@ -536,61 +544,81 @@ pub unsafe extern "C" fn tinydroid_ios_open(guest_or_host_apk: *const c_char, is
 /// Runs the VM for up to `ms` milliseconds. Returns milliseconds until next step, or -1 on exit.
 #[no_mangle]
 pub extern "C" fn tinydroid_ios_step(ms: f64) -> f64 {
-    let Some(rt) = rt_mut() else { return -1.0 };
-    let Some(m) = rt.machine.as_mut() else { return -1.0 };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> f64 {
+        let Some(rt) = rt_mut() else { return -1.0 };
+        let Some(m) = rt.machine.as_mut() else { return -1.0 };
 
-    let d = m.step((ms.max(0.1) * 1e6) as u64);
-    let mut next_open: Option<String> = None;
-    for ev in m.events() {
-        match ev {
-            Event::Open(s) => next_open = Some(s),
-            Event::Home => next_open = Some(String::new()),
-            Event::Keyboard(b) => queues().lock().unwrap().events.push_back(format!("keyboard {}", b as i32)),
-            Event::Crash(s) => queues().lock().unwrap().events.push_back(format!("crash {s}")),
-            _ => {}
+        let d = m.step((ms.max(0.1) * 1e6) as u64);
+        let mut next_open: Option<String> = None;
+        for ev in m.events() {
+            match ev {
+                Event::Open(s) => next_open = Some(s),
+                Event::Home => next_open = Some(String::new()),
+                Event::Keyboard(b) => queues().lock().unwrap().events.push_back(format!("keyboard {}", b as i32)),
+                Event::Crash(s) => {
+                    write_log(&format!("[app crash] {s}"));
+                    queues().lock().unwrap().events.push_back(format!("crash {s}"));
+                }
+                _ => {}
+            }
         }
-    }
-    let exited = m.vm.exit_code.is_some();
-    if let Some(target) = next_open {
-        // In-process app switch (replaces fork/exec on desktop)
-        if let Err(e) = rt.boot(&target) {
-            eprintln!("tinydroid_ios in-process open failed: {e}");
+        let exited = m.vm.exit_code.is_some();
+        if let Some(target) = next_open {
+            write_log(&format!("[open] switching to {target:?}"));
+            if let Err(e) = rt.boot(&target) {
+                write_log(&format!("[open] failed: {e}"));
+                set_last_error(e);
+                return -1.0;
+            }
+            return 0.0;
+        }
+        if exited {
             return -1.0;
         }
-        return 0.0;
+        if d == u64::MAX { 16.0 } else { d as f64 / 1e6 }
+    }));
+    match res {
+        Ok(v) => v,
+        Err(_) => {
+            write_log("[step] caught panic");
+            queues().lock().unwrap().events.push_back("crash step panic (cek tinydroid.log)".into());
+            -1.0
+        }
     }
-    if exited {
-        return -1.0;
-    }
-    if d == u64::MAX { 16.0 } else { d as f64 / 1e6 }
 }
 
 #[no_mangle]
 pub extern "C" fn tinydroid_ios_touch(action: i32, x: f32, y: f32) {
-    if let Some(rt) = rt_mut() {
-        if let Some(m) = rt.machine.as_mut() {
-            m.touch(action, x, y);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(rt) = rt_mut() {
+            if let Some(m) = rt.machine.as_mut() {
+                m.touch(action, x, y);
+            }
         }
-    }
+    }));
 }
 
 #[no_mangle]
 pub extern "C" fn tinydroid_ios_key(action: i32, code: i32, meta: i32) {
-    if let Some(rt) = rt_mut() {
-        if let Some(m) = rt.machine.as_mut() {
-            m.key(action, code, meta);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(rt) = rt_mut() {
+            if let Some(m) = rt.machine.as_mut() {
+                m.key(action, code, meta);
+            }
         }
-    }
+    }));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tinydroid_ios_text(utf8: *const c_char) {
     let s = cstr(utf8);
-    if let Some(rt) = rt_mut() {
-        if let Some(m) = rt.machine.as_mut() {
-            m.text(&s);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(rt) = rt_mut() {
+            if let Some(m) = rt.machine.as_mut() {
+                m.text(&s);
+            }
         }
-    }
+    }));
 }
 
 #[no_mangle]
