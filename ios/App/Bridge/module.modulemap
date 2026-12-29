@@ -1,0 +1,4 @@
+module TinydroidBridge {
+    header "TinydroidBridge.h"
+    export *
+}

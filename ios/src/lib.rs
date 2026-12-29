@@ -1,0 +1,686 @@
+//! Tinydroid iOS Runtime (`staticlib` for Swift/UIKit/Metal host).
+//!
+//! Solves the 5 iOS sideloading blockers:
+//! 1. W^X / No JIT: runs `tinydroid-core` in pure-Rust interpreter mode on `aarch64`.
+//! 2. No `fork`/`exec`: switches Android apps in-process by dropping and rebooting `Machine`.
+//! 3. XNU / Jetsam memory safety: no `SIGSEGV` page-faulting, plus `memory_warning()` GC/trim.
+//! 4. WebView without Chrome/Chromium: bridges `Host::web` / `web_said` to iOS `WKWebView`.
+//! 5. Self-contained C ABI for Xcode / `.ipa` packaging (AltStore / SideStore / TrollStore).
+
+mod fs;
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use tinydroid_core::gfx::geom::IRect;
+use tinydroid_core::machine::{Config, Event, Machine};
+use tinydroid_core::vm::Host;
+
+static START: OnceLock<Instant> = OnceLock::new();
+
+struct SharedQueues {
+    frame_w: i32,
+    frame_h: i32,
+    frame_buf: Vec<u8>,
+    frame_dirty: bool,
+    audio_buf: VecDeque<i16>,
+    audio_listening: bool,
+    web_out: VecDeque<String>,
+    web_in: VecDeque<(u32, String)>,
+    events: VecDeque<String>,
+}
+
+impl SharedQueues {
+    fn new(w: i32, h: i32) -> Self {
+        let len = (w.max(1) as usize) * (h.max(1) as usize) * 4;
+        Self {
+            frame_w: w,
+            frame_h: h,
+            frame_buf: vec![0u8; len],
+            frame_dirty: false,
+            audio_buf: VecDeque::with_capacity(16384),
+            audio_listening: false,
+            web_out: VecDeque::new(),
+            web_in: VecDeque::new(),
+            events: VecDeque::new(),
+        }
+    }
+}
+
+static QUEUES: OnceLock<Mutex<SharedQueues>> = OnceLock::new();
+
+fn queues() -> &'static Mutex<SharedQueues> {
+    QUEUES.get_or_init(|| Mutex::new(SharedQueues::new(720, 1280)))
+}
+
+struct SockEntry {
+    fd: c_int,
+    udp: bool,
+    last_err: i32,
+}
+
+struct IosHost {
+    socks: HashMap<i32, SockEntry>,
+    next_sock: i32,
+    net_bytes: [u64; 4],
+}
+
+impl IosHost {
+    fn new() -> Self {
+        Self {
+            socks: HashMap::new(),
+            next_sock: 1,
+            net_bytes: [0; 4],
+        }
+    }
+}
+
+impl Drop for IosHost {
+    fn drop(&mut self) {
+        for (_, s) in self.socks.drain() {
+            unsafe { libc::close(s.fd) };
+        }
+    }
+}
+
+impl Host for IosHost {
+    fn now(&self) -> u64 {
+        let start = START.get_or_init(Instant::now);
+        start.elapsed().as_nanos() as u64 + 1_000_000_000
+    }
+
+    fn wall_ms(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    fn log(&mut self, prio: i32, tag: &str, msg: &str) {
+        if prio >= 4 {
+            eprintln!("[{tag}] {msg}");
+        }
+    }
+
+    fn random(&mut self, b: &mut [u8]) {
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        unsafe {
+            extern "C" {
+                fn arc4random_buf(buf: *mut std::ffi::c_void, nbytes: usize);
+            }
+            arc4random_buf(b.as_mut_ptr() as *mut std::ffi::c_void, b.len());
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        {
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                use std::io::Read;
+                let _ = f.read_exact(b);
+            }
+        }
+    }
+
+    fn turned(&mut self, w: i32, h: i32) {
+        let mut q = queues().lock().unwrap();
+        q.frame_w = w;
+        q.frame_h = h;
+        q.frame_buf.resize((w.max(1) as usize) * (h.max(1) as usize) * 4, 0);
+        q.events.push_back(format!("turned {w} {h}"));
+    }
+
+    fn show(&mut self, all: &IRect, part: &IRect, px: &[u8], stride: usize, more: bool) {
+        let mut q = queues().lock().unwrap();
+        let fw = q.frame_w.max(1) as usize;
+        let fh = q.frame_h.max(1) as usize;
+        let pw = part.w().max(0) as usize;
+        let ph = part.h().max(0) as usize;
+        for row in 0..ph {
+            let dy = part.t as usize + row;
+            if dy >= fh {
+                break;
+            }
+            let dx = part.l.max(0) as usize;
+            let copy_w = pw.min(fw.saturating_sub(dx));
+            let src_off = row * stride;
+            let dst_off = (dy * fw + dx) * 4;
+            let bytes = copy_w * 4;
+            if src_off + bytes <= px.len() && dst_off + bytes <= q.frame_buf.len() {
+                q.frame_buf[dst_off..dst_off + bytes]
+                    .copy_from_slice(&px[src_off..src_off + bytes]);
+            }
+        }
+        if part.b == all.b && !more {
+            q.frame_dirty = true;
+        }
+    }
+
+    fn listening(&self) -> bool {
+        queues().lock().unwrap().audio_listening
+    }
+
+    fn audio(&mut self, pcm: &[i16]) {
+        let mut q = queues().lock().unwrap();
+        if q.audio_buf.len() < 48000 * 2 {
+            q.audio_buf.extend(pcm.iter().copied());
+        }
+    }
+
+    fn web(&mut self, cmd: &str) -> bool {
+        let mut q = queues().lock().unwrap();
+        q.web_out.push_back(cmd.to_string());
+        true
+    }
+
+    fn web_said(&mut self) -> Option<(u32, String)> {
+        queues().lock().unwrap().web_in.pop_front()
+    }
+
+    fn resolve(&mut self, host: &str) -> Result<Vec<Vec<u8>>, i32> {
+        use std::net::ToSocketAddrs;
+        let addrs = (host, 0u16).to_socket_addrs().map_err(|_| 2)?;
+        let mut out = Vec::new();
+        for a in addrs {
+            match a.ip() {
+                std::net::IpAddr::V4(v4) => out.push(v4.octets().to_vec()),
+                std::net::IpAddr::V6(v6) => out.push(v6.octets().to_vec()),
+            }
+        }
+        if out.is_empty() {
+            Err(2)
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn net_socket(&mut self, family: i32, ty: i32) -> Result<i32, i32> {
+        let fam = if family == 10 { libc::AF_INET6 } else { libc::AF_INET };
+        let udp = ty == 2;
+        let stype = if udp { libc::SOCK_DGRAM } else { libc::SOCK_STREAM };
+        let fd = unsafe { libc::socket(fam, stype, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(13));
+        }
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        let id = self.next_sock;
+        self.next_sock += 1;
+        self.socks.insert(id, SockEntry { fd, udp, last_err: 0 });
+        Ok(id)
+    }
+
+    fn net_connect(&mut self, h: i32, ip: &[u8], port: u16) -> Result<(), i32> {
+        let entry = self.socks.get_mut(&h).ok_or(9)?;
+        let rc = if ip.len() == 4 {
+            let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sa.sin_family = libc::AF_INET as libc::sa_family_t;
+            sa.sin_port = port.to_be();
+            sa.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes([ip[0], ip[1], ip[2], ip[3]]),
+            };
+            unsafe {
+                libc::connect(
+                    entry.fd,
+                    &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+        } else if ip.len() == 16 {
+            let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sa.sin6_port = port.to_be();
+            sa.sin6_addr.s6_addr.copy_from_slice(ip);
+            unsafe {
+                libc::connect(
+                    entry.fd,
+                    &sa as *const libc::sockaddr_in6 as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        } else {
+            return Err(22);
+        };
+        if rc == 0 {
+            entry.last_err = 0;
+            Ok(())
+        } else {
+            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(101);
+            if e == libc::EINPROGRESS {
+                Err(115)
+            } else {
+                entry.last_err = e;
+                Err(e)
+            }
+        }
+    }
+
+    fn net_send(&mut self, h: i32, b: &[u8], _to: Option<(&[u8], u16)>) -> Result<usize, i32> {
+        let entry = self.socks.get_mut(&h).ok_or(9)?;
+        let n = unsafe { libc::send(entry.fd, b.as_ptr() as *const _, b.len(), 0) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(32);
+            Err(if e == libc::EAGAIN || e == libc::EWOULDBLOCK { 11 } else { e })
+        } else {
+            self.net_bytes[2] += n as u64;
+            self.net_bytes[3] += 1;
+            Ok(n as usize)
+        }
+    }
+
+    fn net_recv(&mut self, h: i32, b: &mut [u8], peek: bool) -> Result<(usize, Option<(Vec<u8>, u16)>), i32> {
+        let entry = self.socks.get_mut(&h).ok_or(9)?;
+        let flags = if peek { libc::MSG_PEEK } else { 0 };
+        let n = unsafe { libc::recv(entry.fd, b.as_mut_ptr() as *mut _, b.len(), flags) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(107);
+            Err(if e == libc::EAGAIN || e == libc::EWOULDBLOCK { 11 } else { e })
+        } else {
+            if !peek {
+                self.net_bytes[0] += n as u64;
+                self.net_bytes[1] += 1;
+            }
+            Ok((n as usize, None))
+        }
+    }
+
+    fn net_udp(&mut self, h: i32) -> bool {
+        self.socks.get(&h).map_or(false, |s| s.udp)
+    }
+
+    fn net_poll(&mut self, h: i32) -> u16 {
+        let Some(entry) = self.socks.get(&h) else { return 0 };
+        let mut p = libc::pollfd {
+            fd: entry.fd,
+            events: libc::POLLIN | libc::POLLOUT,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut p, 1, 0) };
+        p.revents as u16
+    }
+
+    fn net_error(&mut self, h: i32) -> i32 {
+        let Some(entry) = self.socks.get_mut(&h) else { return 111 };
+        let mut err: c_int = 0;
+        let mut len = std::mem::size_of::<c_int>() as libc::socklen_t;
+        unsafe {
+            libc::getsockopt(
+                entry.fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut err as *mut _ as *mut _,
+                &mut len,
+            );
+        }
+        if err != 0 {
+            entry.last_err = err;
+        }
+        entry.last_err
+    }
+
+    fn net_close(&mut self, h: i32) {
+        if let Some(s) = self.socks.remove(&h) {
+            unsafe { libc::close(s.fd) };
+        }
+    }
+
+    fn net_count(&mut self) -> [u64; 4] {
+        self.net_bytes
+    }
+}
+
+struct RuntimeState {
+    system_dir: String,
+    data_dir: String,
+    w: i32,
+    h: i32,
+    dpi: i32,
+    locale: String,
+    tz: String,
+    bound_apks: Vec<(String, String)>,
+    machine: Option<Machine>,
+}
+
+impl RuntimeState {
+    fn boot(&mut self, open_target: &str) -> Result<(), String> {
+        // Single-process app switching: save and drop old Machine first so Only::THERE is freed.
+        if let Some(mut old) = self.machine.take() {
+            old.vm.ext.files.fs.sync();
+            drop(old);
+        }
+        let mut f = fs::IosFs::new(&self.system_dir, &self.data_dir)?;
+        for (guest, host) in &self.bound_apks {
+            f.bind_apk(guest, host);
+        }
+        let mut jars = Vec::new();
+        for name in [
+            "tinydroid.dex",
+            "classes.dex",
+            "classes2.dex",
+            "classes3.dex",
+            "classes4.dex",
+            "classes5.dex",
+            "classes6.dex",
+        ] {
+            if let Some(d) = f.map_system(&format!("/system/framework/{name}")) {
+                let jar = if name == "tinydroid.dex" {
+                    "/system/framework/tinydroid.jar"
+                } else {
+                    "/system/framework/framework.jar"
+                };
+                jars.push((jar.to_string(), d));
+            }
+        }
+        if jars.is_empty() {
+            return Err(format!("no framework DEX files found in {}/system/framework", self.system_dir));
+        }
+        let mut cfg = Config {
+            w: self.w,
+            h: self.h,
+            dpi: self.dpi,
+            cache: "/data/cache".into(),
+            net: true,
+            budget_mb: 128,
+            ..Default::default()
+        };
+        cfg.here(self.locale.clone(), self.tz.clone(), None, "");
+        let mut m = Machine::new(Box::new(IosHost::new()), Box::new(f), &jars, &cfg)?;
+        m.open(open_target)?;
+        self.machine = Some(m);
+        Ok(())
+    }
+}
+
+static mut STATE: Option<RuntimeState> = None;
+
+#[allow(static_mut_refs)]
+fn rt_mut() -> Option<&'static mut RuntimeState> {
+    unsafe { STATE.as_mut() }
+}
+
+unsafe fn cstr<'a>(p: *const c_char) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tinydroid_ios_boot(
+    system_dir: *const c_char,
+    data_dir: *const c_char,
+    open_target: *const c_char,
+    w: i32,
+    h: i32,
+    dpi: i32,
+    locale: *const c_char,
+    tz: *const c_char,
+) -> i32 {
+    {
+        let mut q = queues().lock().unwrap();
+        *q = SharedQueues::new(w, h);
+    }
+    let mut rt = RuntimeState {
+        system_dir: cstr(system_dir),
+        data_dir: cstr(data_dir),
+        w,
+        h,
+        dpi,
+        locale: cstr(locale),
+        tz: cstr(tz),
+        bound_apks: Vec::new(),
+        machine: None,
+    };
+    let target = cstr(open_target);
+    match rt.boot(&target) {
+        Ok(()) => {
+            STATE = Some(rt);
+            0
+        }
+        Err(e) => {
+            eprintln!("tinydroid_ios_boot error: {e}");
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tinydroid_ios_open(guest_or_host_apk: *const c_char, is_host_file: bool) -> i32 {
+    let arg = cstr(guest_or_host_apk);
+    let Some(rt) = rt_mut() else { return -1 };
+    let target = if is_host_file && !arg.is_empty() {
+        let fname = std::path::Path::new(&arg)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("app.apk");
+        let guest = format!("/data/local/tmp/{fname}");
+        rt.bound_apks.retain(|x| x.0 != guest);
+        rt.bound_apks.push((guest.clone(), arg));
+        guest
+    } else {
+        arg
+    };
+    match rt.boot(&target) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("tinydroid_ios_open error: {e}");
+            -1
+        }
+    }
+}
+
+/// Runs the VM for up to `ms` milliseconds. Returns milliseconds until next step, or -1 on exit.
+#[no_mangle]
+pub extern "C" fn tinydroid_ios_step(ms: f64) -> f64 {
+    let Some(rt) = rt_mut() else { return -1.0 };
+    let Some(m) = rt.machine.as_mut() else { return -1.0 };
+
+    let d = m.step((ms.max(0.1) * 1e6) as u64);
+    let mut next_open: Option<String> = None;
+    for ev in m.events() {
+        match ev {
+            Event::Open(s) => next_open = Some(s),
+            Event::Home => next_open = Some(String::new()),
+            Event::Keyboard(b) => queues().lock().unwrap().events.push_back(format!("keyboard {}", b as i32)),
+            Event::Crash(s) => queues().lock().unwrap().events.push_back(format!("crash {s}")),
+            _ => {}
+        }
+    }
+    let exited = m.vm.exit_code.is_some();
+    if let Some(target) = next_open {
+        // In-process app switch (replaces fork/exec on desktop)
+        if let Err(e) = rt.boot(&target) {
+            eprintln!("tinydroid_ios in-process open failed: {e}");
+            return -1.0;
+        }
+        return 0.0;
+    }
+    if exited {
+        return -1.0;
+    }
+    if d == u64::MAX { 16.0 } else { d as f64 / 1e6 }
+}
+
+#[no_mangle]
+pub extern "C" fn tinydroid_ios_touch(action: i32, x: f32, y: f32) {
+    if let Some(rt) = rt_mut() {
+        if let Some(m) = rt.machine.as_mut() {
+            m.touch(action, x, y);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tinydroid_ios_key(action: i32, code: i32, meta: i32) {
+    if let Some(rt) = rt_mut() {
+        if let Some(m) = rt.machine.as_mut() {
+            m.key(action, code, meta);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tinydroid_ios_text(utf8: *const c_char) {
+    let s = cstr(utf8);
+    if let Some(rt) = rt_mut() {
+        if let Some(m) = rt.machine.as_mut() {
+            m.text(&s);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tinydroid_ios_memory_warning() {
+    if let Some(rt) = rt_mut() {
+        if let Some(m) = rt.machine.as_mut() {
+            m.vm.gc(true);
+            m.vm.trim_memory();
+            m.vm.ext.files.fs.reclaim(true, 10_000_000);
+            m.vm.ext.files.fs.sync();
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tinydroid_ios_sync() {
+    if let Some(rt) = rt_mut() {
+        if let Some(m) = rt.machine.as_mut() {
+            m.vm.ext.files.fs.sync();
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tinydroid_ios_copy_frame(out_rgba: *mut u8, max_bytes: usize, out_w: *mut i32, out_h: *mut i32) -> bool {
+    let mut q = queues().lock().unwrap();
+    if !q.frame_dirty {
+        return false;
+    }
+    if !out_w.is_null() {
+        *out_w = q.frame_w;
+    }
+    if !out_h.is_null() {
+        *out_h = q.frame_h;
+    }
+    let n = q.frame_buf.len().min(max_bytes);
+    if !out_rgba.is_null() && n > 0 {
+        std::ptr::copy_nonoverlapping(q.frame_buf.as_ptr(), out_rgba, n);
+    }
+    q.frame_dirty = false;
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn tinydroid_ios_set_audio_listening(on: bool) {
+    queues().lock().unwrap().audio_listening = on;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tinydroid_ios_drain_audio(out_pcm: *mut i16, max_samples: usize) -> usize {
+    if out_pcm.is_null() || max_samples == 0 {
+        return 0;
+    }
+    let mut q = queues().lock().unwrap();
+    let n = q.audio_buf.len().min(max_samples);
+    for i in 0..n {
+        if let Some(s) = q.audio_buf.pop_front() {
+            *out_pcm.add(i) = s;
+        }
+    }
+    n
+}
+
+#[no_mangle]
+pub extern "C" fn tinydroid_ios_poll_web_cmd() -> *mut c_char {
+    let cmd = queues().lock().unwrap().web_out.pop_front();
+    match cmd.and_then(|s| CString::new(s).ok()) {
+        Some(c) => c.into_raw(),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tinydroid_ios_web_reply(page: u32, json: *const c_char) {
+    let s = cstr(json);
+    queues().lock().unwrap().web_in.push_back((page, s));
+}
+
+#[no_mangle]
+pub extern "C" fn tinydroid_ios_poll_event() -> *mut c_char {
+    let ev = queues().lock().unwrap().events.pop_front();
+    match ev.and_then(|s| CString::new(s).ok()) {
+        Some(c) => c.into_raw(),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tinydroid_ios_free_str(p: *mut c_char) {
+    if !p.is_null() {
+        drop(CString::from_raw(p));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_bridge_roundtrip() {
+        let mut host = IosHost::new();
+        assert!(host.web("open 1"));
+        let cmd_ptr = tinydroid_ios_poll_web_cmd();
+        assert!(!cmd_ptr.is_null());
+        let cmd = unsafe { CStr::from_ptr(cmd_ptr).to_string_lossy().into_owned() };
+        unsafe { tinydroid_ios_free_str(cmd_ptr) };
+        assert_eq!(cmd, "open 1");
+
+        let reply = CString::new("{\"method\":\"Tinydroid.ready\"}").unwrap();
+        unsafe { tinydroid_ios_web_reply(1, reply.as_ptr()) };
+        assert_eq!(
+            host.web_said(),
+            Some((1, "{\"method\":\"Tinydroid.ready\"}".to_string()))
+        );
+    }
+
+    #[test]
+    fn framebuffer_and_audio_queues() {
+        {
+            let mut q = queues().lock().unwrap();
+            *q = SharedQueues::new(4, 4);
+        }
+        let mut host = IosHost::new();
+        let all = IRect { l: 0, t: 0, r: 4, b: 4 };
+        let px = vec![0xFFu8; 4 * 4 * 4];
+        host.show(&all, &all, &px, 16, false);
+
+        let mut out = vec![0u8; 64];
+        let mut w = 0;
+        let mut h = 0;
+        assert!(unsafe { tinydroid_ios_copy_frame(out.as_mut_ptr(), out.len(), &mut w, &mut h) });
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(out[0], 0xFF);
+        assert!(!unsafe { tinydroid_ios_copy_frame(out.as_mut_ptr(), out.len(), &mut w, &mut h) });
+
+        tinydroid_ios_set_audio_listening(true);
+        assert!(host.listening());
+        host.audio(&[100, -100, 200, -200]);
+        let mut pcm = [0i16; 8];
+        let n = unsafe { tinydroid_ios_drain_audio(pcm.as_mut_ptr(), pcm.len()) };
+        assert_eq!(n, 4);
+        assert_eq!(&pcm[..4], &[100, -100, 200, -200]);
+    }
+
+    #[test]
+    fn socket_lifecycle() {
+        let mut host = IosHost::new();
+        let ips = host.resolve("127.0.0.1").unwrap();
+        assert!(!ips.is_empty());
+        let s = host.net_socket(2, 1).unwrap();
+        let _ = host.net_poll(s);
+        host.net_close(s);
+    }
+}

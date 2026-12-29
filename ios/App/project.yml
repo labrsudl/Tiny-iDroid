@@ -1,0 +1,38 @@
+name: Tinydroid
+options:
+  bundleIdPrefix: org.tinydroid
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  Tinydroid:
+    type: application
+    platform: iOS
+    sources:
+      - path: .
+        excludes:
+          - project.yml
+          - Bridge/module.modulemap
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.tinydroid.ios
+        SWIFT_VERSION: "5.9"
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/Bridge
+        LIBRARY_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/../../target/aarch64-apple-ios/release
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -ltinydroid_ios
+          - -lc++
+          - -lz
+        ENABLE_BITCODE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    dependencies:
+      - sdk: AVFoundation.framework
+      - sdk: WebKit.framework
+      - sdk: UIKit.framework
+      - sdk: CoreGraphics.framework
