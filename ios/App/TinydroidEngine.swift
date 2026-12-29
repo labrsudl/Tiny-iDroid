@@ -46,10 +46,16 @@ final class TinydroidEngine: ObservableObject {
 
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let dataDir = docs.appendingPathComponent("tinydroid-data", isDirectory: true).path
-        let docsSystemDex = docs.appendingPathComponent("system/framework/tinydroid.dex").path
-        let systemDir = FileManager.default.fileExists(atPath: docsSystemDex)
-            ? docs.path
-            : (Bundle.main.resourcePath ?? docs.path)
+        let candidates = [
+            docs.path,
+            docs.appendingPathComponent("image", isDirectory: true).path,
+            dataDir,
+            Bundle.main.resourcePath ?? docs.path,
+        ]
+        let systemDir = candidates.first(where: { dir in
+            let dex = URL(fileURLWithPath: dir).appendingPathComponent("system/framework/tinydroid.dex").path
+            return FileManager.default.fileExists(atPath: dex)
+        }) ?? docs.path
         let locale = Locale.current.identifier.replacingOccurrences(of: "_", with: "-")
         let tz = TimeZone.current.identifier
 
@@ -66,7 +72,14 @@ final class TinydroidEngine: ObservableObject {
         }
 
         if rc != 0 {
-            statusText = "Gagal boot: pastikan folder system/ tersedia di Bundle atau Documents"
+            var detail = ""
+            if let errPtr = tinydroid_ios_last_error() {
+                detail = String(cString: errPtr)
+                tinydroid_ios_free_str(errPtr)
+            }
+            statusText = detail.isEmpty
+                ? "Gagal boot: system/framework/tinydroid.dex tidak ditemukan di \(docs.lastPathComponent)"
+                : "Gagal boot: \(detail)"
             return
         }
 

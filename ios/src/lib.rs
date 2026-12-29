@@ -355,23 +355,19 @@ impl RuntimeState {
             f.bind_apk(guest, host);
         }
         let mut jars = Vec::new();
-        for name in [
-            "tinydroid.dex",
-            "classes.dex",
-            "classes2.dex",
-            "classes3.dex",
-            "classes4.dex",
-            "classes5.dex",
-            "classes6.dex",
-        ] {
-            if let Some(d) = f.map_system(&format!("/system/framework/{name}")) {
-                let jar = if name == "tinydroid.dex" {
-                    "/system/framework/tinydroid.jar"
-                } else {
-                    "/system/framework/framework.jar"
-                };
-                jars.push((jar.to_string(), d));
-            }
+        if let Some(d) = f.map_system("/system/framework/tinydroid.dex") {
+            jars.push(("/system/framework/tinydroid.jar".to_string(), d));
+        }
+        for i in 1.. {
+            let name = if i == 1 {
+                "classes.dex".to_string()
+            } else {
+                format!("classes{i}.dex")
+            };
+            let Some(d) = f.map_system(&format!("/system/framework/{name}")) else {
+                break;
+            };
+            jars.push(("/system/framework/framework.jar".to_string(), d));
         }
         if jars.is_empty() {
             return Err(format!("no framework DEX files found in {}/system/framework", self.system_dir));
@@ -394,6 +390,21 @@ impl RuntimeState {
 }
 
 static mut STATE: Option<RuntimeState> = None;
+static LAST_ERR: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn set_last_error(msg: String) {
+    *LAST_ERR.get_or_init(|| Mutex::new(String::new())).lock().unwrap() = msg;
+}
+
+#[no_mangle]
+pub extern "C" fn tinydroid_ios_last_error() -> *mut c_char {
+    let msg = LAST_ERR
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+        .unwrap()
+        .clone();
+    CString::new(msg).map_or(std::ptr::null_mut(), |c| c.into_raw())
+}
 
 #[allow(static_mut_refs)]
 fn rt_mut() -> Option<&'static mut RuntimeState> {
@@ -437,10 +448,12 @@ pub unsafe extern "C" fn tinydroid_ios_boot(
     let target = cstr(open_target);
     match rt.boot(&target) {
         Ok(()) => {
+            set_last_error(String::new());
             STATE = Some(rt);
             0
         }
         Err(e) => {
+            set_last_error(e.clone());
             eprintln!("tinydroid_ios_boot error: {e}");
             -1
         }

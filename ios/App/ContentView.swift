@@ -12,7 +12,7 @@ struct ContentView: View {
             HStack {
                 Text(engine.statusText)
                     .font(.caption)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .foregroundColor(.secondary)
                 Spacer()
                 Button("Import APK") {

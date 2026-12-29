@@ -33,6 +33,7 @@ size_t tinydroid_ios_drain_audio(int16_t *out_pcm, size_t max_samples);
 char *tinydroid_ios_poll_web_cmd(void);
 void tinydroid_ios_web_reply(uint32_t page, const char *json);
 char *tinydroid_ios_poll_event(void);
+char *tinydroid_ios_last_error(void);
 void tinydroid_ios_free_str(char *p);
 
 #ifdef __cplusplus
