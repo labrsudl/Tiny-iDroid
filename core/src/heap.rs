@@ -31,11 +31,16 @@ pub const CARD_SHIFT: u32 = 9;
 pub const LONG: u32 = (LARGE - 8) / 4;
 pub const CARD: u32 = 1 << CARD_SHIFT;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 pub(crate) const RESERVE: usize = 1 << 30;
+#[cfg(target_os = "ios")]
+pub(crate) const RESERVE: usize = 256 << 20;
 /// What an app may have, as much as a phone gives to one with `largeHeap`: from there on it gets an OutOfMemoryError. The rest of the address space is for
 /// the collector, which copies what lives, and for whoever goes on without asking.
+#[cfg(not(target_os = "ios"))]
 const MOST: usize = 512 << 20;
+#[cfg(target_os = "ios")]
+const MOST: usize = 192 << 20;
 pub enum Room { Yes, /* collect first, and ask again */ Later, No }
 
 /// Address space of the card table and of the table of first objects in the browser.
@@ -227,12 +232,16 @@ impl Heap {
     pub fn new() -> Heap {
         unsafe {
             // PROT_READ|WRITE, MAP_PRIVATE|ANON|NORESERVE: address space only
-            let base = mmap(std::ptr::null_mut(), RESERVE, 3, 0x4022, -1, 0) as usize;
+            let flags = if cfg!(target_vendor = "apple") { 0x1002 } else { 0x4022 };
+            let base = mmap(std::ptr::null_mut(), RESERVE, 3, flags, -1, 0) as usize;
             let tables = (RESERVE >> CARD_SHIFT << 1) + (RESERVE >> 5) + Heap::TABLES;
-            let cards = mmap(std::ptr::null_mut(), tables, 3, 0x4022, -1, 0);
+            let cards = mmap(std::ptr::null_mut(), tables, 3, flags, -1, 0);
             assert!(base as isize != -1 && cards as isize != -1, "cannot reserve the heap");
-            madvise(base as *mut u8, RESERVE, 15); // no transparent huge pages
-            madvise(cards, tables, 15);
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                madvise(base as *mut u8, RESERVE, 15); // no transparent huge pages
+                madvise(cards, tables, 15);
+            }
             let mut h = Heap::empty(base, cards, cards.add(RESERVE >> CARD_SHIFT));
             h.marks = cards.add(RESERVE >> CARD_SHIFT << 1) as *mut u32;
             h.seeds = h.marks.add(RESERVE >> 7);

@@ -446,15 +446,28 @@ pub unsafe extern "C" fn tinydroid_ios_boot(
         machine: None,
     };
     let target = cstr(open_target);
-    match rt.boot(&target) {
-        Ok(()) => {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.boot(&target)));
+    match res {
+        Ok(Ok(())) => {
             set_last_error(String::new());
             STATE = Some(rt);
             0
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             set_last_error(e.clone());
             eprintln!("tinydroid_ios_boot error: {e}");
+            -1
+        }
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown rust panic during boot".to_string()
+            };
+            set_last_error(format!("panic: {msg}"));
+            eprintln!("tinydroid_ios_boot panic: {msg}");
             -1
         }
     }

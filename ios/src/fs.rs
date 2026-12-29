@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use tinydroid_core::vfs::*;
 
 const MAP_FIXED: i32 = 0x10;
-const MAP_ANONYMOUS: i32 = if cfg!(any(target_os = "macos", target_os = "ios")) { 0x1000 } else { 0x20 };
+const MAP_ANONYMOUS: i32 = 0x20;
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const PROT_EXEC: i32 = 4;
